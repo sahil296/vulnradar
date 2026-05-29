@@ -1,0 +1,1 @@
+{"scan_id":"a871014c-8ac4-4b2f-990c-2cb158e37878","target":"example.com","mode":"safe","tools":["network","ssl"],"status":"pending","message":"Scan launched. Connect to WebSocket /ws/a871014c-8ac4-4b2f-990c-2cb158e37878 for live progress."}

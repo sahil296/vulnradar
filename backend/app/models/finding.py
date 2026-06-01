@@ -19,6 +19,7 @@ class Finding(Base):
     exploit_available = Column(Boolean, default=False)
     exploit_url = Column(String(500), nullable=True)
     risk_score = Column(Float, nullable=True)
+    score_explanation = Column(Text, nullable=True)
     remediation = Column(Text, nullable=True)
     patch_url = Column(String(500), nullable=True)
     scanner_source = Column(String(50), nullable=True)

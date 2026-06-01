@@ -1,4 +1,6 @@
+import asyncio
 import json
+import logging
 from uuid import UUID
 from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,13 +12,43 @@ from app.scanners.web import WebScanner
 from app.scanners.ssl import SSLScanner
 from app.scanners.dns import DNSScanner
 from app.agent.orchestrator import run_agent
+from app.config import settings
 from app.services.websocket_service import manager
+
+logger = logging.getLogger("vulnradar.scan")
+
 
 async def run_scan(scan_id: UUID, target: str, mode: str, tools: list, db: AsyncSession):
     try:
+        await asyncio.wait_for(
+            _run_scan_impl(scan_id, target, mode, tools, db),
+            timeout=settings.max_scan_timeout,
+        )
+    except asyncio.TimeoutError:
         scan = await db.get(Scan, scan_id)
-        scan.status = ScanStatus.running
-        await db.commit()
+        if scan:
+            scan.status = ScanStatus.failed
+            await db.commit()
+        logger.warning("Scan %s timed out after %ss", scan_id, settings.max_scan_timeout)
+        await manager.broadcast(scan_id, {
+            "event": "error",
+            "message": f"Scan timed out after {settings.max_scan_timeout}s",
+            "progress": 0,
+        })
+
+
+async def _transition(scan: Scan, status: ScanStatus, db: AsyncSession) -> None:
+    logger.info("Scan %s status transition: %s -> %s at %s", scan.id, scan.status, status, datetime.utcnow().isoformat())
+    scan.status = status
+    await db.commit()
+
+
+async def _run_scan_impl(scan_id: UUID, target: str, mode: str, tools: list, db: AsyncSession):
+    try:
+        scan = await db.get(Scan, scan_id)
+        if not scan:
+            return
+        await _transition(scan, ScanStatus.running, db)
 
         await manager.broadcast(scan_id, {"event": "status", "message": "Scan started", "progress": 5})
 
@@ -58,11 +90,10 @@ async def run_scan(scan_id: UUID, target: str, mode: str, tools: list, db: Async
             finding = Finding(scan_id=scan_id, **f)
             db.add(finding)
 
-        scan.status = ScanStatus.completed
         scan.overall_risk = overall_risk
         scan.composite_score = composite_score
         scan.completed_at = datetime.utcnow()
-        await db.commit()
+        await _transition(scan, ScanStatus.completed, db)
 
         await manager.broadcast(scan_id, {
             "event": "complete",
@@ -76,6 +107,5 @@ async def run_scan(scan_id: UUID, target: str, mode: str, tools: list, db: Async
     except Exception as e:
         scan = await db.get(Scan, scan_id)
         if scan:
-            scan.status = ScanStatus.failed
-            await db.commit()
+            await _transition(scan, ScanStatus.failed, db)
         await manager.broadcast(scan_id, {"event": "error", "message": str(e), "progress": 0})

@@ -7,6 +7,8 @@ backend/.pytest_cache/
 backend/coverage.xml
 backend/test-results.xml
 backend/.env
+backend/storage/
+storage/files/
 
 # Node
 frontend/node_modules/
@@ -15,6 +17,7 @@ frontend/.env
 
 # Docker
 *.log
+.env
 
 # MacOS
 .DS_Store
@@ -28,3 +31,4 @@ frontend/.env
 *.pem
 *.key
 *.secret
+.aider*

@@ -15,6 +15,7 @@ class FindingOut(BaseModel):
     exploit_available: bool
     exploit_url: Optional[str]
     risk_score: Optional[float]
+    score_explanation: Optional[str] = None
     remediation: Optional[str]
     patch_url: Optional[str]
     scanner_source: Optional[str]

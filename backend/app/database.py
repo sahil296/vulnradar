@@ -14,5 +14,9 @@ async def get_db():
 
 async def init_db():
     async with engine.begin() as conn:
-        from app.models import scan, finding
+        from app.models import agent, file, finding, scan
         await conn.run_sync(Base.metadata.create_all)
+        try:
+            await conn.exec_driver_sql("ALTER TABLE findings ADD COLUMN IF NOT EXISTS score_explanation TEXT")
+        except Exception:
+            pass

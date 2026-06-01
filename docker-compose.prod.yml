@@ -1,0 +1,196 @@
+services:
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        - REACT_APP_API_URL=http://localhost:8000
+    image: vulnradar-frontend:${VERSION:-latest}
+    container_name: vulnradar-frontend-prod
+    ports:
+      - "80:80"
+    environment:
+      - REACT_APP_API_URL=http://localhost:8000
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - vulnradar-network
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  backend:
+    image: vulnradar-backend:${VERSION:-latest}
+    container_name: vulnradar-backend-prod
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://vulnradar:${DB_PASSWORD:-vulnradar123}@postgres:5432/vulnradar
+      - ENVIRONMENT=production
+      - AI_BASE_URL=${AI_BASE_URL:-http://host.docker.internal:11434/v1}
+      - AI_API_KEY=${AI_API_KEY:-}
+      - AI_MODEL=${AI_MODEL:-gpt-oss:20b-cloud}
+      - AI_AGENT_NAME=${AI_AGENT_NAME:-VulnRadar Custom Agent}
+      - AI_TOR_ENABLED=${AI_TOR_ENABLED:-true}
+      - TOR_SOCKS_PROXY=${TOR_SOCKS_PROXY:-socks5h://tor:9050}
+      - AGENT_RUNNER_ENABLED=${AGENT_RUNNER_ENABLED:-true}
+      - AGENT_ALLOW_TOOL_INSTALL=${AGENT_ALLOW_TOOL_INSTALL:-true}
+      - AGENT_DOCKER_NETWORK=${AGENT_DOCKER_NETWORK:-vulnradar-network}
+      - AGENT_LINUX_IMAGE=${AGENT_LINUX_IMAGE:-vulnradar-linux-runner:latest}
+      - AGENT_PYTHON_IMAGE=${AGENT_PYTHON_IMAGE:-vulnradar-python-runner:latest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      tor:
+        condition: service_started
+      linux-runner:
+        condition: service_started
+      python-runner:
+        condition: service_started
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - vulnradar-network
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  agent-runner:
+    image: vulnradar-backend:${VERSION:-latest}
+    container_name: vulnradar-agent-runner-prod
+    command: ["python", "-m", "app.runner_main"]
+    healthcheck:
+      disable: true
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://vulnradar:${DB_PASSWORD:-vulnradar123}@postgres:5432/vulnradar
+      - AGENT_RUNNER_ENABLED=${AGENT_RUNNER_ENABLED:-true}
+      - AGENT_JOB_TIMEOUT_SECONDS=${AGENT_JOB_TIMEOUT_SECONDS:-180}
+      - AGENT_MAX_OUTPUT_BYTES=${AGENT_MAX_OUTPUT_BYTES:-20000}
+      - AGENT_DOCKER_NETWORK=${AGENT_DOCKER_NETWORK:-vulnradar-network}
+      - AGENT_LINUX_IMAGE=${AGENT_LINUX_IMAGE:-vulnradar-linux-runner:latest}
+      - AGENT_PYTHON_IMAGE=${AGENT_PYTHON_IMAGE:-vulnradar-python-runner:latest}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      postgres:
+        condition: service_healthy
+      linux-runner:
+        condition: service_started
+      python-runner:
+        condition: service_started
+    networks:
+      - vulnradar-network
+    restart: always
+
+  linux-runner:
+    build: ./runner/linux
+    image: vulnradar-linux-runner:latest
+    container_name: vulnradar-linux-runner-prod
+    command: ["tail", "-f", "/dev/null"]
+    networks:
+      - vulnradar-network
+    restart: always
+
+  python-runner:
+    build: ./runner/python
+    image: vulnradar-python-runner:latest
+    container_name: vulnradar-python-runner-prod
+    command: ["tail", "-f", "/dev/null"]
+    networks:
+      - vulnradar-network
+    restart: always
+
+  tor:
+    image: dperson/torproxy:latest
+    container_name: vulnradar-tor-prod
+    networks:
+      - vulnradar-network
+    restart: always
+
+  postgres:
+    image: postgres:15-alpine
+    container_name: vulnradar-postgres-prod
+    environment:
+      POSTGRES_USER: vulnradar
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-vulnradar123}
+      POSTGRES_DB: vulnradar
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - vulnradar-network
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vulnradar"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: vulnradar-prometheus-prod
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+    networks:
+      - vulnradar-network
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/healthy"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: vulnradar-grafana-prod
+    ports:
+      - "3001:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-vulnradar123}
+    volumes:
+      - grafana_data:/var/lib/grafana
+    networks:
+      - vulnradar-network
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+networks:
+  vulnradar-network:
+    name: vulnradar-network
+    driver: bridge
+
+volumes:
+  postgres_data:
+  grafana_data:

@@ -1,22 +1,56 @@
 from typing import Dict
 
-def calculate_risk_score(cve: Dict) -> float:
+
+def _clamp(score: float) -> int:
+    return int(round(max(0, min(100, score))))
+
+
+def compute(
+    cvss: float = 0.0,
+    exploited: bool = False,
+    exploit_available: bool = False,
+    severity: str = "",
+    kev_listed: bool = False,
+) -> tuple[int, str]:
     score = 0.0
+    parts: list[str] = []
 
-    cvss = cve.get("cvss_score") or 0
-    score += cvss * 7
+    cvss_value = float(cvss or 0)
+    cvss_points = cvss_value * 5.1
+    score += cvss_points
+    parts.append(f"CVSS {cvss_value:g} (+{int(round(cvss_points))}pts)")
 
-    if cve.get("actively_exploited"):
-        score += 20
+    if exploited:
+        score += 30
+        parts.append("Active exploit (+30pts)")
 
-    if cve.get("exploit_available"):
+    if kev_listed:
+        score += 15
+        parts.append("KEV listed (+15pts)")
+
+    if exploit_available:
         score += 10
+        parts.append("Public exploit (+10pts)")
 
-    severity = cve.get("severity", "")
     severity_bonus = {"CRITICAL": 10, "HIGH": 7, "MEDIUM": 3, "LOW": 0}
-    score += severity_bonus.get(severity, 0)
+    bonus = severity_bonus.get(str(severity or "").upper(), 0)
+    if bonus:
+        score += bonus
+        parts.append(f"{str(severity).upper()} severity (+{bonus}pts)")
 
-    return round(min(score, 100), 2)
+    final_score = _clamp(score)
+    parts.append(f"Total: {final_score}/100")
+    return final_score, " | ".join(parts)
+
+def calculate_risk_score(cve: Dict) -> float:
+    score, _ = compute(
+        cvss=cve.get("cvss_score") or 0,
+        exploited=bool(cve.get("actively_exploited")),
+        exploit_available=bool(cve.get("exploit_available")),
+        severity=cve.get("severity", ""),
+        kev_listed=bool(cve.get("kev_listed")),
+    )
+    return float(score)
 
 def calculate_composite_score(findings: list) -> tuple:
     if not findings:
@@ -28,7 +62,7 @@ def calculate_composite_score(findings: list) -> tuple:
 
     avg = sum(scores) / len(scores)
     max_score = max(scores)
-    composite = round((avg * 0.4) + (max_score * 0.6), 1)
+    composite = max(0, min(100, round((avg * 0.4) + (max_score * 0.6), 1)))
 
     if composite >= 80:
         risk_level = "CRITICAL"

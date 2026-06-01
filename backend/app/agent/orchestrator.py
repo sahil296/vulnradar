@@ -2,7 +2,7 @@ from typing import List, Dict
 from app.agent.fingerprint import extract_services
 from app.agent.cve_lookup import lookup_cves
 from app.agent.exploit_check import check_exploits
-from app.agent.risk_scorer import calculate_risk_score, calculate_composite_score
+from app.agent.risk_scorer import calculate_composite_score, compute
 from app.agent.report_generator import generate_remediation
 
 async def run_agent(scan_results: List[Dict]) -> tuple:
@@ -15,7 +15,13 @@ async def run_agent(scan_results: List[Dict]) -> tuple:
         enriched_cves = await check_exploits(cves)
 
         for cve in enriched_cves:
-            risk_score = calculate_risk_score(cve)
+            risk_score, score_explanation = compute(
+                cvss=cve.get("cvss_score") or 0,
+                exploited=bool(cve.get("actively_exploited")),
+                exploit_available=bool(cve.get("exploit_available")),
+                severity=cve.get("severity", ""),
+                kev_listed=bool(cve.get("kev_listed")),
+            )
             remediation, patch_url = generate_remediation(cve, service.get("name", ""))
 
             all_findings.append({
@@ -29,6 +35,7 @@ async def run_agent(scan_results: List[Dict]) -> tuple:
                 "exploit_available": cve.get("exploit_available", False),
                 "exploit_url": cve.get("exploit_url"),
                 "risk_score": risk_score,
+                "score_explanation": score_explanation,
                 "remediation": remediation,
                 "patch_url": patch_url,
                 "scanner_source": service.get("source")
@@ -50,6 +57,7 @@ async def run_agent(scan_results: List[Dict]) -> tuple:
                         "exploit_available": False,
                         "exploit_url": None,
                         "risk_score": 70.0 if finding["severity"] == "HIGH" else 90.0,
+                        "score_explanation": f"Scanner severity {finding.get('severity')} | Total: {70 if finding['severity'] == 'HIGH' else 90}/100",
                         "remediation": finding.get("detail"),
                         "patch_url": None,
                         "scanner_source": scanner

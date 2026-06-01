@@ -1,142 +1,186 @@
 import json
-import asyncio
+import logging
+import re
+import time
+from typing import Optional
 from uuid import UUID
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, BackgroundTasks
-from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
 
-from app.database import init_db, AsyncSessionLocal
-from app.models.scan import Scan, ScanMode
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+
+from app.ai.attack_chains import detect_chains
+from app.ai.commentary import get_commentary
+from app.ai.custom_agent_client import analyze_scan, chat
+from app.ai.model_client import is_available as model_is_available
+from app.ai.research_client import tor_status
+from app.ai.web_search import search_vulnerability, search_dark_web
+from app.config import settings
+from app.database import AsyncSessionLocal, init_db
+from app.metrics import active_scans, metrics_endpoint, scans_total
 from app.models.finding import Finding
-from app.schemas.scan import ScanRequest, ScanResponse, ScanStatusResponse
+from app.models.scan import Scan
 from app.schemas.finding import FindingOut, ReportOut
+from app.schemas.agent import (
+    AgentActionCreate,
+    AgentActionOut,
+    AgentDashboardOut,
+    AgentJobOut,
+    AgentMessageIn,
+    AgentMessageOut,
+    AgentSessionCreate,
+    AgentSessionOut,
+    ScopePolicyIn,
+    ScopePolicyOut,
+)
+from app.schemas.scan import ScanRequest, ScanResponse, ScanStatusResponse
+from app.services.agent_service import (
+    approve_action,
+    create_session,
+    get_dashboard,
+    get_job,
+    handle_message,
+    list_actions,
+    propose_manual_action,
+    reject_action,
+    save_scope,
+)
+from app.services.agent_terminal import bridge_terminal
 from app.services.scan_service import run_scan
 from app.services.websocket_service import manager
-from app.metrics import metrics_endpoint, scans_total, active_scans
 
 app = FastAPI(
-    title="VulnRadar API",
+    title="NEXUS API",
     description="AI-Powered Network & Web Vulnerability Scanner",
-    version="1.0.0"
+    version="5.0"
 )
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
+logger = logging.getLogger("nexus.api")
+_rate_limits: dict[str, dict[str, float | int]] = {}
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.cors_origins,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-@app.on_event("startup")
-async def startup():
-    await init_db()
 
-# ─── ONLY PUBLIC ENDPOINT ───────────────────────────
-@app.post("/api/scan", response_model=ScanResponse, tags=["Scanner"])
-async def launch_scan(request: ScanRequest, background_tasks: BackgroundTasks):
-    """
-    Launch a vulnerability scan against a target.
-    - **target**: IP address, CIDR range, or URL
-    - **mode**: safe (passive) or aggressive (active)
-    - **tools**: list of scanners to run
-    """
-    async with AsyncSessionLocal() as db:
-        scan = Scan(
-            target=request.target,
-            mode=request.mode.value,
-            tools=json.dumps([t.value for t in request.tools]),
-            status="pending"
+@app.middleware("http")
+async def production_guardrails(request: Request, call_next):
+    started = time.perf_counter()
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.time()
+    window = _rate_limits.get(client_ip)
+
+    if not window or now >= float(window["reset"]):
+        window = {"count": 0, "reset": now + 60}
+        _rate_limits[client_ip] = window
+
+    window["count"] = int(window["count"]) + 1
+    if int(window["count"]) > settings.rate_limit_rpm:
+        response = JSONResponse(
+            status_code=429,
+            content={"detail": "Rate limit exceeded. Try again shortly."},
         )
-        db.add(scan)
-        await db.commit()
-        await db.refresh(scan)
+    else:
+        try:
+            response = await call_next(request)
+        except Exception:
+            duration = (time.perf_counter() - started) * 1000
+            logger.exception("%s | %s | %s | 500 | %.2fms", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), request.method, request.url.path, duration)
+            raise
 
-        scans_total.labels(mode=request.mode.value, status="started").inc()
-        active_scans.inc()
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-XSS-Protection"] = "1; mode=block"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
 
-        background_tasks.add_task(
-            run_scan_with_db,
-            scan.id,
-            request.target,
-            request.mode.value,
-            [t.value for t in request.tools]
-        )
+    duration = (time.perf_counter() - started) * 1000
+    status = response.status_code
+    log_fn = logger.info
+    if status >= 500:
+        log_fn = logger.error
+    elif status >= 400:
+        log_fn = logger.warning
+    log_fn("%s | %s | %s | %s | %.2fms", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), request.method, request.url.path, status, duration)
+    return response
 
-        return ScanResponse(
-            scan_id=scan.id,
-            target=request.target,
-            mode=request.mode.value,
-            tools=[t.value for t in request.tools],
-            status="pending",
-            message=f"Scan launched. Connect to WebSocket /ws/{scan.id} for live progress."
-        )
 
-# ─── WEBSOCKET (frontend live feed) ─────────────────
-@app.websocket("/ws/{scan_id}")
-async def websocket_endpoint(websocket: WebSocket, scan_id: UUID):
-    await manager.connect(scan_id, websocket)
-    try:
-        while True:
-            await websocket.receive_text()
-    except WebSocketDisconnect:
-        manager.disconnect(scan_id, websocket)
+class AIChatRequest(BaseModel):
+    message: str = Field(..., min_length=1)
+    scan_id: Optional[UUID] = None
 
-# ─── INTERNAL ENDPOINTS (frontend reads only) ───────
-@app.get("/api/scan/{scan_id}", response_model=ScanStatusResponse, tags=["Internal"])
-async def get_scan_status(scan_id: UUID):
+
+class AIChatResponse(BaseModel):
+    response: str
+    sources: list = Field(default_factory=list)
+
+
+class AISearchResponse(BaseModel):
+    results: list[dict]
+
+
+class AICommentaryResponse(BaseModel):
+    commentary: str
+
+
+class AIAnalyzeResponse(BaseModel):
+    summary: str
+    attack_chains: list[dict]
+    priority_fixes: list
+    web_results: list[dict]
+    ai_analysis: dict
+
+
+class AIStatusResponse(BaseModel):
+    status: str
+    message: str
+    provider: str | None = None
+    model: str | None = None
+    llm_status: str | None = None
+    tor_status: str | None = None
+    runner_status: str | None = None
+
+
+@app.post("/api/agent/sessions/{session_id}/message", response_model=AgentMessageOut)
+async def post_agent_message(
+    session_id: UUID,
+    message: str = Form(""),
+    strategy: str = Form("standard"),
+    vector: str = Form("web"),
+    target_uri: Optional[str] = Form(None),
+    scope_policy_id: Optional[UUID] = Form(None),
+    files: list[UploadFile] = File([]),
+):
+    # Placeholder for file handling
+    for file in files:
+        content = await file.read()
+        # In a real app, you'd save this to a secure location
+        # and pass the reference to the agent.
+        message += f"\n\n--- Attached File: {file.filename} ---\n{content.decode()[:2000]}\n--- End File ---"
+
     async with AsyncSessionLocal() as db:
-        scan = await db.get(Scan, scan_id)
-        findings_result = await db.execute(select(Finding).where(Finding.scan_id == scan_id))
-        findings = findings_result.scalars().all()
-        return ScanStatusResponse(
-            scan_id=scan.id,
-            status=scan.status.value,
-            overall_risk=scan.overall_risk,
-            composite_score=scan.composite_score,
-            findings_count=len(findings),
-            created_at=scan.created_at,
-            completed_at=scan.completed_at
-        )
-
-@app.get("/api/scan/{scan_id}/report", response_model=ReportOut, tags=["Internal"])
-async def get_report(scan_id: UUID):
-    async with AsyncSessionLocal() as db:
-        scan = await db.get(Scan, scan_id)
-        result = await db.execute(select(Finding).where(Finding.scan_id == scan_id))
-        findings = result.scalars().all()
-
-        findings_out = [FindingOut.model_validate(f) for f in findings]
-        return ReportOut(
-            scan_id=scan.id,
-            target=scan.target,
-            mode=scan.mode.value,
-            overall_risk=scan.overall_risk,
-            composite_score=scan.composite_score,
-            findings=findings_out,
-            total_findings=len(findings_out),
-            critical_count=sum(1 for f in findings_out if f.severity == "CRITICAL"),
-            high_count=sum(1 for f in findings_out if f.severity == "HIGH"),
-            medium_count=sum(1 for f in findings_out if f.severity == "MEDIUM"),
-            low_count=sum(1 for f in findings_out if f.severity == "LOW"),
-        )
-
-@app.get("/api/scans", tags=["Internal"])
-async def list_scans():
-    async with AsyncSessionLocal() as db:
-        result = await db.execute(select(Scan).order_by(Scan.created_at.desc()).limit(50))
-        scans = result.scalars().all()
-        return [{"id": str(s.id), "target": s.target, "mode": s.mode, "status": s.status, "overall_risk": s.overall_risk, "created_at": str(s.created_at)} for s in scans]
-
-@app.get("/health", tags=["System"])
-async def health():
-    return {"status": "healthy", "service": "VulnRadar API"}
-
-@app.get("/metrics", tags=["System"])
-async def metrics():
-    return await metrics_endpoint()
-
-async def run_scan_with_db(scan_id, target, mode, tools):
-    async with AsyncSessionLocal() as db:
-        await run_scan(scan_id, target, mode, tools, db)
-        active_scans.dec()
+        try:
+            result = await handle_message(
+                db,
+                session_id,
+                message,
+                scope_policy_id,
+                strategy,
+                vector,
+                target_uri,
+            )
+            return {
+                "session_id": session_id,
+                "response": result["response"],
+                "pending_actions": result["actions"],
+                "sources": result["sources"],
+                "suggested_runner": "python" if "python" in result["response"].lower() else None,
+            }
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
